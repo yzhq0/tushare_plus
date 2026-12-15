@@ -101,7 +101,7 @@ def test_concurrent_paging_returns_dataframe_in_offset_order(tmp_path):
 def test_datacube_defaults_are_production_safe(tmp_path):
     client = DataCubeAPI(token="test-token", api_limits_file=str(tmp_path / "limits.csv"))
 
-    assert client.api_url == "http://datacubeapi.foundersc.com"
+    assert client.api_url == "https://datacubeapi.foundersc.com"
     assert client.enable_rate_limit is False
     assert client.use_env_proxy is False
 

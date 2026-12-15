@@ -3286,5 +3286,5 @@ class DataCubeAPI(TushareAPI):
             api_limits_default_filename=api_limits_default_filename
         )
         # 设置新的API URL
-        self.api_url = "http://datacubeapi.foundersc.com"
+        self.api_url = "https://datacubeapi.foundersc.com"
         self._api_required_params['fund_nav'] = {'end_date': '20250506'}  # 方正DataCube的必要参数

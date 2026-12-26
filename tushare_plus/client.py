@@ -801,6 +801,7 @@ class APILimitDetector:
             logger.error(f"从 {self.csv_path} 删除 {api_name} 的限制参数失败: {str(e)}")
 
 class TushareAPI:
+    _access_denied_codes = ()
 
     def __init__(
         self,
@@ -956,138 +957,45 @@ class TushareAPI:
         if required_params is None:
             required_params = {}
 
-        try:
-            self.logger.info(f"开始探测接口 {api_name} 的单次请求限制...")
-            # 构造请求参数，包含必要参数
+        # Each size is a distinct probe, with no nested data-request retries.
+        for limit in (None, 500000, 200000, 100000, 50000, 20000, 10000, 5000):
             params = required_params.copy()
-
-            # 不设置limit参数，直接请求
-            payload = {
-                "api_name": api_name,
-                "token": self.token,
-                "params": params,
-                "fields": fields
-            }
-            req = Request(
-                self.api_url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST"
-            )
-            with self._urlopen(req) as response:
-                result = json.loads(response.read().decode("utf-8"))
-                if result["code"] != 0:
-                    safe_message = _redact_error_message(
-                        result["msg"],
-                        params,
-                        extra_secrets=[self.token],
-                    )
-                    raise APIResponseError(result["code"], safe_message)
-                count, has_more = self._validate_limit_probe_data(result.get("data"))
+            if limit is not None:
+                params["limit"] = limit
+            req = self._build_request(api_name, params, fields)
+            try:
+                data = self._request_once(req, params)
+                count, has_more = self._validate_limit_probe_data(data)
                 observed_size = self._probe_page_size(count, has_more, params.get("limit"))
-                self.logger.info(
-                    f"接口 {api_name} 探测返回 {count} 条，"
-                    f"复用分页大小 {observed_size}，has_more={has_more}"
-                )
-                return _RequestLimit(
-                    observed_size,
-                    cacheable=count > 0,
-                    probe={
-                        "api_name": api_name,
-                        "params": copy.deepcopy(params),
-                        "fields": fields,
-                        "data": result["data"],
-                        "requested_limit": params.get("limit"),
-                    },
-                )
-        except Exception as e:
-            safe_error = _redact_error_message(
-                e,
-                required_params,
-                extra_secrets=[self.token],
+            except Exception as error:
+                # Reducing the page size cannot grant access to a denied API.
+                if isinstance(error, APIResponseError) and error.code in self._access_denied_codes:
+                    raise
+                safe_error = _redact_error_message(error, params, extra_secrets=[self.token])
+                self.logger.warning(f"探测接口 {api_name} 失败，limit={limit}: {safe_error}")
+                if limit is not None and not isinstance(error, APIResponseError):
+                    time.sleep(0.5)
+                continue
+
+            self.logger.info(
+                f"接口 {api_name} 探测返回 {count} 条，"
+                f"复用分页大小 {observed_size}，has_more={has_more}"
             )
-            self.logger.warning(f"探测接口 {api_name} 的单次请求限制失败: {safe_error}")
-            # 失败时尝试手动指定限制值进行重试
-            self.logger.info(f"开始使用预设限制值重试探测接口 {api_name}...")
-            
-            # 定义尝试的限制值列表，从50万开始，按优化步长递减
-            retry_limits = [500000, 200000, 100000, 50000, 20000, 10000, 5000]
-            
-            for limit_value in retry_limits:
-                try:
-                    self.logger.info(f"尝试使用限制值 {limit_value} 探测接口 {api_name}...")
-                    params = required_params.copy()
-                    params["limit"] = limit_value
-                    
-                    payload = {
-                        "api_name": api_name,
-                        "token": self.token,
-                        "params": params,
-                        "fields": fields
-                    }
-                    req = Request(
-                        self.api_url,
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST"
-                    )
-                    
-                    # Reuse the client-level timeout contract; probing should
-                    # not have a separate hard-coded blocking duration.
-                    with self._urlopen(req) as response:
-                        result = json.loads(response.read().decode("utf-8"))
-                        if result["code"] != 0:
-                            safe_message = _redact_error_message(
-                                result["msg"],
-                                params,
-                                extra_secrets=[self.token],
-                            )
-                            self.logger.warning(f"限制值 {limit_value} 请求失败: {safe_message}")
-                            continue
-                        
-                        count, has_more = self._validate_limit_probe_data(
-                            result.get("data")
-                        )
-                        
-                        # Only confirmed exhaustion earns growth headroom.
-                        # A capped/non-terminal response keeps its observed
-                        # stride so concurrent offsets do not skip rows.
-                        effective_limit = self._probe_page_size(count, has_more, limit_value)
-                        self.logger.info(
-                            f"成功使用限制值 {limit_value} 探测接口 {api_name}，"
-                            f"实际返回 {count} 条，采用分页大小 {effective_limit}"
-                        )
-                        return _RequestLimit(
-                            effective_limit,
-                            cacheable=count > 0,
-                            probe={
-                                "api_name": api_name,
-                                "params": copy.deepcopy(required_params),
-                                "fields": fields,
-                                "data": result["data"],
-                                "requested_limit": limit_value,
-                            },
-                        )
-                        
-                except Exception as retry_error:
-                    safe_error = _redact_error_message(
-                        retry_error,
-                        params,
-                        extra_secrets=[self.token],
-                    )
-                    self.logger.warning(f"使用限制值 {limit_value} 探测失败: {safe_error}")
-                    # 继续尝试下一个更小的限制值
-                    time.sleep(0.5)  # 短暂延迟，避免频繁请求
-                    continue
-            
-            # Unknown is not equivalent to 5000.  A guessed large stride can
-            # skip rows in concurrent mode when the recovered server silently
-            # applies a smaller cap.  One row is slow but fail-closed; callers
-            # with a verified profile can explicitly pass limit_per_request.
-            self.logger.warning(
-                f"所有重试尝试均失败，接口 {api_name} 使用保守分页大小 1"
+            return _RequestLimit(
+                observed_size,
+                cacheable=count > 0,
+                probe={
+                    "api_name": api_name,
+                    "params": copy.deepcopy(required_params),
+                    "fields": fields,
+                    "data": data,
+                    "requested_limit": params.get("limit"),
+                },
             )
-            return _RequestLimit(1, cacheable=False)
+
+        # A guessed larger stride can skip rows if the server silently caps a page.
+        self.logger.warning(f"所有探测均失败，接口 {api_name} 使用保守分页大小 1")
+        return _RequestLimit(1, cacheable=False)
 
     @staticmethod
     def _probe_page_size(count, has_more, requested_limit=None):
@@ -1362,74 +1270,58 @@ class TushareAPI:
         if delay > 0:
             time.sleep(delay)
 
-    def _make_request(self, api_name, params, fields, retry_count=0):
-        """构造并发送HTTP POST请求，支持重试机制"""
-        # 检查并遵守访问频率限制
-        # 避免循环调用，只在非探测模式下检查频率限制
-        if self.enable_rate_limit and api_name in self._api_info_cache:
-            self._respect_rate_limit(api_name)
-
+    def _build_request(self, api_name, params, fields):
         payload = {
             "api_name": api_name,
             "token": self.token,
             "params": params,
             "fields": fields
         }
-        req = Request(
+        return Request(
             self.api_url,
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST"
         )
-        try:
-            with self._urlopen(req) as response:
-                result = json.loads(response.read().decode("utf-8"))
-                if result["code"] != 0:
-                    safe_message = _redact_error_message(
-                        result["msg"],
-                        params,
-                        extra_secrets=[self.token],
-                    )
-                    # 记录错误并根据错误类型定义是否重试
-                    if retry_count < self.max_retries and self._should_retry(result["code"]):
-                        error_msg = f"Error {result['code']}: {safe_message}"
-                        self.logger.warning(f"{api_name} 请求失败，将重试: {error_msg}")
-                        self._retry_sleep(retry_count)
-                        return self._make_request(api_name, params, fields, retry_count + 1)
-                    raise APIResponseError(result["code"], safe_message)
-                return result["data"]
-        except Exception as e:
-            if isinstance(e, APIResponseError) and not self._should_retry(e.code):
-                raise
-            if retry_count < self.max_retries:
-                safe_error = _redact_error_message(
-                    e,
-                    params,
-                    extra_secrets=[self.token],
-                )
-                self.logger.warning(f"{api_name} 请求失败，将重试: {safe_error}")
-                self._retry_sleep(retry_count)
-                return self._make_request(api_name, params, fields, retry_count + 1)
-            safe_error = _redact_error_message(
-                e,
-                params,
-                extra_secrets=[self.token],
+
+    def _request_once(self, req, params):
+        """Send one request and preserve the provider code with a redacted message."""
+        with self._urlopen(req) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        if result["code"] != 0:
+            safe_message = _redact_error_message(
+                result.get("msg", ""), params, extra_secrets=[self.token]
             )
-            raise Exception(
-                f"Request failed after {self.max_retries} retries: {safe_error}"
-            )
+            raise APIResponseError(result["code"], safe_message)
+        return result["data"]
+
+    def _make_request(self, api_name, params, fields, retry_count=0):
+        """Share one retry budget across transport and API failures for this page."""
+        while True:
+            if self.enable_rate_limit and api_name in self._api_info_cache:
+                self._respect_rate_limit(api_name)
+            req = self._build_request(api_name, params, fields)
+            try:
+                return self._request_once(req, params)
+            except APIResponseError as error:
+                if not self._should_retry(error.code) or retry_count >= self.max_retries:
+                    raise
+                safe_error = str(error)
+            except Exception as error:
+                safe_error = _redact_error_message(error, params, extra_secrets=[self.token])
+                if retry_count >= self.max_retries:
+                    raise Exception(
+                        f"Request failed after {self.max_retries} retries: {safe_error}"
+                    ) from None
+
+            self.logger.warning(f"{api_name} 请求失败，将重试: {safe_error}")
+            self._retry_sleep(retry_count)
+            retry_count += 1
 
     def _should_retry(self, error_code):
-        """根据错误码判断是否应该重试"""
-        # 可以根据 API 文档中的错误码定义来完善此函数
-        # 通常，网络错误、服务器临时错误应该重试，参数错误等不应重试
-        retry_error_codes = [
-            -1,  # 系统错误
-            40203,  # 请求过于频繁
-            500,  # 服务器内部错误
-            503   # 服务不可用
-        ]
-        return error_code in retry_error_codes
+        if error_code in self._access_denied_codes:
+            return False
+        return error_code in (-1, 40203, 500, 503)
 
     def _respect_rate_limit(self, api_name):
         # Partition-level concurrency can call this method from several worker
@@ -3248,6 +3140,9 @@ class DataCubeAPI(TushareAPI):
     用于访问类似Tushare的数据源的客户端，方正DataCube。
     默认禁用API访问频率限制。
     """
+    # DataCube reports missing interface access as 40203.
+    _access_denied_codes = (40203, "40203")
+
     def __init__(
         self,
         token=None,

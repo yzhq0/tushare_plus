@@ -1,6 +1,6 @@
-"""Tushare API 客户端
+"""DataCube 与 Tushare API 客户端
 
-本模块提供了访问 Tushare 金融数据 API 的客户端实现。
+两个客户端独立配置服务，共用分页和分区下载逻辑。
 主要功能：
 1. 自动探测并记录各接口的单次传输限制和访问频率限制
 2. 自动处理分页请求，支持获取超过单次传输限制的数据
@@ -26,6 +26,7 @@
     )
 """
 
+from abc import ABC, abstractmethod
 import json
 import time
 import logging
@@ -800,37 +801,22 @@ class APILimitDetector:
         except Exception as e:
             logger.error(f"从 {self.csv_path} 删除 {api_name} 的限制参数失败: {str(e)}")
 
-class TushareAPI:
+
+class BaseAPI(ABC):
+    """Shared request, pagination and checkpoint logic for the two API clients."""
+
     _access_denied_codes = ()
+    _retryable_codes = ()
 
     def __init__(
-        self,
-        token=None,
-        max_workers=5,
-        max_retries=3,
-        retry_delay=1,
-        retry_backoff=2.0,
-        retry_jitter=0.1,
-        max_retry_delay=60,
-        request_timeout: Optional[float] = 60,
-        enable_rate_limit=True,
-        use_env_proxy: bool = True,
-        custom_params_file=None,
-        api_limits_file: Optional[str] = None,
-        api_limits_default_filename: str = "tushare_api_limits.csv" # 新增参数，TushareAPI的默认文件名
+        self, *, token, api_url, max_workers, max_retries, retry_delay,
+        retry_backoff, retry_jitter, max_retry_delay, request_timeout,
+        enable_rate_limit, use_env_proxy, custom_params_file, api_limits_file,
+        api_limits_default_filename
     ):
-        # 创建实例级别的logger，使用实际的类名
         self.logger = logging.getLogger(self.__class__.__name__)
-        
-        if token:
-            self.token = token
-        else:
-            self.token = os.environ.get('TUSHARE_TOKEN')
-
-        if not self.token:
-            raise ValueError("Tushare token must be provided either as an argument or via TUSHARE_TOKEN environment variable.")
-
-        self.api_url = "http://api.tushare.pro"
+        self.token = token
+        self.api_url = api_url
         self.max_workers = max_workers
         self.max_retries = max_retries
         self.retry_delay = retry_delay
@@ -1030,77 +1016,9 @@ class TushareAPI:
             )
         return len(items), has_more
 
+    @abstractmethod
     def _detect_rate_limit(self, api_name: str, required_params: Dict = None) -> int:
-        """探测每分钟访问频率限制
-        
-        参数:
-            api_name: API接口名称
-            required_params: 必要的请求参数
-        """
-        if required_params is None:
-            required_params = {}
-
-        # 使用小数据量快速测试
-        test_limit = 100
-        count = 0
-        start_time = time.time()
-        
-        # 初始化该API的访问历史记录（用于后续频率控制）
-        if not hasattr(self, '_api_call_history'):
-            self._api_call_history = {}
-        if api_name not in self._api_call_history:
-            self._api_call_history[api_name] = []
-
-        # 构造请求参数，包含必要参数
-        params = required_params.copy()
-        params["limit"] = test_limit
-
-        # 避免循环调用，直接发送请求
-        payload = {
-            "api_name": api_name,
-            "token": self.token,
-            "params": params,
-            "fields": ""
-        }
-
-        while time.time() - start_time < 60:
-            try:
-                req = Request(
-                    self.api_url,
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST"
-                )
-                with self._urlopen(req) as response:
-                    result = json.loads(response.read().decode("utf-8"))
-                    if result["code"] != 0:
-                        if "每分钟最多访问" in result["msg"]:
-                            break
-                        safe_message = _redact_error_message(
-                            result["msg"],
-                            params,
-                            extra_secrets=[self.token],
-                        )
-                        raise Exception(f"Error {result['code']}: {safe_message}")
-                count += 1
-                # 记录本次调用时间到访问历史中
-                self._api_call_history[api_name].append(time.time())
-                # 短暂休息以避免立即触发限制
-                # time.sleep(0.1)
-            except Exception as e:
-                if "每分钟最多访问" in str(e):
-                    break
-                else:
-                    raise e
-
-
-        detected_limit = max(1, count)
-        
-        # 如果探测过程中达到了限制，记录最后一次请求的时间
-        if count > 0 and len(self._api_call_history[api_name]) > 0:
-            self.logger.info(f"接口 {api_name} 在探测过程中发送了 {count} 次请求，可能需要等待API限制重置")
-            
-        return detected_limit
+        """Return the provider's per-minute limit, or zero to disable throttling."""
 
     def get_api_info(
         self,
@@ -1321,7 +1239,7 @@ class TushareAPI:
     def _should_retry(self, error_code):
         if error_code in self._access_denied_codes:
             return False
-        return error_code in (-1, 40203, 500, 503)
+        return error_code in self._retryable_codes
 
     def _respect_rate_limit(self, api_name):
         # Partition-level concurrency can call this method from several worker
@@ -2440,8 +2358,7 @@ class TushareAPI:
             )
         if getattr(page_size, "cacheable", True):
             self._partition_page_sizes[plan.api_name] = int(page_size)
-            # DataCube has no rate detector. Do not invent a zero/unlimited
-            # rate in Tushare's persistent cache merely to record a page size.
+            # Only persist zero when rate limiting is disabled for this client.
             if not self.enable_rate_limit:
                 self.limit_detector.save_api_limits(plan.api_name, int(page_size), 0)
         return int(page_size)
@@ -3135,13 +3052,127 @@ class TushareAPI:
         return execution.paths
 
 
-class DataCubeAPI(TushareAPI):
-    """
-    用于访问类似Tushare的数据源的客户端，方正DataCube。
-    默认禁用API访问频率限制。
-    """
-    # DataCube reports missing interface access as 40203.
+class TushareAPI(BaseAPI):
+    """Tushare client with optional environment proxies and per-minute throttling."""
+
+    _retryable_codes = (-1, 40203, 500, 503)
+
+    def __init__(
+        self,
+        token=None,
+        max_workers=5,
+        max_retries=3,
+        retry_delay=1,
+        retry_backoff=2.0,
+        retry_jitter=0.1,
+        max_retry_delay=60,
+        request_timeout: Optional[float] = 60,
+        enable_rate_limit=True,
+        use_env_proxy: bool = True,
+        custom_params_file=None,
+        api_limits_file: Optional[str] = None,
+        api_limits_default_filename: str = "tushare_api_limits.csv"
+    ):
+        token = token or os.environ.get("TUSHARE_TOKEN")
+        if not token:
+            raise ValueError(
+                "Tushare token must be provided either as an argument or via TUSHARE_TOKEN environment variable."
+            )
+        super().__init__(
+            token=token,
+            api_url="http://api.tushare.pro",
+            max_workers=max_workers,
+            max_retries=max_retries,
+            retry_delay=retry_delay,
+            retry_backoff=retry_backoff,
+            retry_jitter=retry_jitter,
+            max_retry_delay=max_retry_delay,
+            request_timeout=request_timeout,
+            enable_rate_limit=enable_rate_limit,
+            use_env_proxy=use_env_proxy,
+            custom_params_file=custom_params_file,
+            api_limits_file=api_limits_file,
+            api_limits_default_filename=api_limits_default_filename
+        )
+
+    def _detect_rate_limit(self, api_name: str, required_params: Dict = None) -> int:
+        """探测每分钟访问频率限制
+
+        参数:
+            api_name: API接口名称
+            required_params: 必要的请求参数
+        """
+        if required_params is None:
+            required_params = {}
+
+        # 使用小数据量快速测试
+        test_limit = 100
+        count = 0
+        start_time = time.time()
+
+        # 初始化该API的访问历史记录（用于后续频率控制）
+        if not hasattr(self, '_api_call_history'):
+            self._api_call_history = {}
+        if api_name not in self._api_call_history:
+            self._api_call_history[api_name] = []
+
+        # 构造请求参数，包含必要参数
+        params = required_params.copy()
+        params["limit"] = test_limit
+
+        # 避免循环调用，直接发送请求
+        payload = {
+            "api_name": api_name,
+            "token": self.token,
+            "params": params,
+            "fields": ""
+        }
+
+        while time.time() - start_time < 60:
+            try:
+                req = Request(
+                    self.api_url,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
+                with self._urlopen(req) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                    if result["code"] != 0:
+                        if "每分钟最多访问" in result["msg"]:
+                            break
+                        safe_message = _redact_error_message(
+                            result["msg"],
+                            params,
+                            extra_secrets=[self.token],
+                        )
+                        raise Exception(f"Error {result['code']}: {safe_message}")
+                count += 1
+                # 记录本次调用时间到访问历史中
+                self._api_call_history[api_name].append(time.time())
+                # 短暂休息以避免立即触发限制
+                # time.sleep(0.1)
+            except Exception as e:
+                if "每分钟最多访问" in str(e):
+                    break
+                else:
+                    raise e
+
+
+        detected_limit = max(1, count)
+
+        # 如果探测过程中达到了限制，记录最后一次请求的时间
+        if count > 0 and len(self._api_call_history[api_name]) > 0:
+            self.logger.info(f"接口 {api_name} 在探测过程中发送了 {count} 次请求，可能需要等待API限制重置")
+
+        return detected_limit
+
+
+class DataCubeAPI(BaseAPI):
+    """Direct HTTPS client for DataCube without active rate probing."""
+
     _access_denied_codes = (40203, "40203")
+    _retryable_codes = (-1, 500, 503)
 
     def __init__(
         self,
@@ -3157,16 +3188,13 @@ class DataCubeAPI(TushareAPI):
         api_limits_file: Optional[str] = None,
         api_limits_default_filename: str = "datacube_api_limits.csv"
     ):
-
-        if not token:
-            token = os.environ.get('DATACUBE_TOKEN')
-
+        token = token or os.environ.get("DATACUBE_TOKEN")
         if not token:
             raise ValueError("Token must be provided either as an argument or via DATACUBE_TOKEN environment variable.")
 
-        # 调用父类的构造函数，并明确设置 enable_rate_limit=False
         super().__init__(
             token=token,
+            api_url="https://datacubeapi.foundersc.com",
             max_workers=max_workers,
             max_retries=max_retries,
             retry_delay=retry_delay,
@@ -3174,12 +3202,14 @@ class DataCubeAPI(TushareAPI):
             retry_jitter=retry_jitter,
             max_retry_delay=max_retry_delay,
             request_timeout=request_timeout,
-            enable_rate_limit=False,  # 禁用频率限制
+            enable_rate_limit=False,
             use_env_proxy=False,
             custom_params_file=custom_params_file,
             api_limits_file=api_limits_file,
             api_limits_default_filename=api_limits_default_filename
         )
-        # 设置新的API URL
-        self.api_url = "https://datacubeapi.foundersc.com"
-        self._api_required_params['fund_nav'] = {'end_date': '20250506'}  # 方正DataCube的必要参数
+        # Preserve the DataCube-specific probe contract for this endpoint.
+        self._api_required_params["fund_nav"] = {"end_date": "20250506"}
+
+    def _detect_rate_limit(self, api_name: str, required_params: Dict = None) -> int:
+        return 0

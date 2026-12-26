@@ -1,6 +1,21 @@
 # Tushare Plus
 
-增强版Tushare API客户端，提供自动分页、并发请求和频率限制功能。
+目前主要面向方正数立方（DataCube）开发和验证，保留既有 Tushare 客户端和包名。
+离线测试覆盖两种客户端，Tushare 服务端的实时兼容性未持续验证。
+
+## 客户端结构和兼容性
+
+`DataCubeAPI` 和 `TushareAPI` 并列继承抽象基类 `BaseAPI`，共用请求、分页、重试、并发和分区续跑。
+既有导入、构造参数和具体类的模块路径保持不变。在请求条件相同时，原有有效分区仍可续跑。
+
+| 客户端 | 凭据环境变量 | 网络和频率控制 | 业务码 40203 |
+|---|---|---|---|
+| `DataCubeAPI` | `DATACUBE_TOKEN` | HTTPS 直连，不主动探测频率 | 权限不足，立即停止 |
+| `TushareAPI` | `TUSHARE_TOKEN` | 沿用原地址，可配置环境代理和频率控制 | 沿用原有重试规则 |
+
+需要同时接受两种客户端的代码可从 `tushare_plus` 导入 `BaseAPI` 用于类型注解或
+`isinstance(client, BaseAPI)`。原先的 `isinstance(client, TushareAPI)` 对 DataCube 实例将返回
+`False`。只使用具体客户端的调用方无需迁移。
 
 ## 特点
 

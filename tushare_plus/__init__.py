@@ -4,6 +4,7 @@
 from .client import (
     APILimitDetector,
     APIResponseError,
+    BaseAPI,
     DataCubeAPI,
     DuplicateKeyError,
     PaginationError,
@@ -21,6 +22,7 @@ from .client import (
 
 __version__ = '0.1.15'
 __all__ = [
+    'BaseAPI',
     'TushareAPI',
     'APILimitDetector',
     'DataCubeAPI',
